@@ -1,0 +1,74 @@
+name: Firmware
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Determine build versions
+        id: versions
+        run: |
+          echo "firmware=build-${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+      - name: Pull ESPHome image
+        run: |
+          for attempt in 1 2 3; do
+            docker pull ghcr.io/esphome/esphome:latest && break
+            if (( attempt == 3 )); then
+              exit 1
+            fi
+            sleep 10
+          done
+      - name: Build firmware
+        id: firmware
+        uses: esphome/build-action@3301aa1b44afedfd446fc8ef9d9ddf352bb01a2d
+        with:
+          yaml-file: firmware/anzeige.yaml
+          substitutions: firmware_version=${{ steps.versions.outputs.firmware }}
+      - name: Prepare downloads and OTA manifest
+        env:
+          NAME: ${{ steps.firmware.outputs.name }}
+          VERSION: ${{ steps.versions.outputs.firmware }}
+        run: |
+          mkdir site
+          cp "$NAME/$NAME.factory.bin" site/firmware.factory.bin
+          cp "$NAME/$NAME.ota.bin" "site/$VERSION.ota.bin"
+          python3 .github/make_manifest.py "$VERSION" site
+          cp site/manifest.json site/manifest-v2.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: site/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: firmware-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check current branch head
+        id: current
+        run: |
+          head=$(git ls-remote origin "$GITHUB_REF" | cut -f1)
+          test -n "$head"
+          echo "publish=$([[ "$head" == "$GITHUB_SHA" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - uses: actions/deploy-pages@v4
+        id: deploy
+        if: steps.current.outputs.publish == 'true'

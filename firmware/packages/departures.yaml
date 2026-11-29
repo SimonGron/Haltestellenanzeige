@@ -1,0 +1,115 @@
+globals:
+  - id: display_resting
+    type: bool
+  - id: fetch_due
+    type: bool
+    initial_value: 'true'
+  - id: last_attempt
+    type: uint32_t
+  - id: vrr_failures
+    type: uint8_t
+  - id: data_status
+    type: std::string
+    initial_value: '"Warte auf Abfahrten"'
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          auto now = id(clock_local).now();
+          id(display_resting) = !id(display_enabled).state || (now.is_valid() && board::station_record.id[0]
+              && board::night(now.hour, id(night_start).state, id(night_end).state));
+          int brightness = id(display_resting) ? 0 : int(id(display_brightness).state);
+          if (brightness == 0 && board::active_overlay(id(display_overlay), id(overlay_until), board::uptime_ms())
+                                 != board::BootAction::None) brightness = 30;
+          const bool updating = id(update_notice) || id(firmware_release).state == update::UPDATE_STATE_INSTALLING;
+          if (updating) brightness = std::max(brightness, 30);
+          if (brightness != id(active_brightness)) {
+            id(backlight_pwm).set_level(brightness / 100.0f);
+            id(active_brightness) = brightness;
+          }
+          if (updating) return;
+          if (id(display_resting)) {
+            id(fetch_due) = true;
+            return;
+          }
+          if (!now.is_valid() || !id(wlan).is_connected() || !board::has_stop(board::station_record.id, board::station_record.name)) return;
+          const auto uptime = millis();
+          if (uptime - id(connected_at) < 2000U) return;
+          const uint32_t retry_delay = id(vrr_failures) == 1 ? 3000U : id(vrr_failures) == 2 ? 8000U : 60000U;
+          if (id(fetch_due) || uptime - id(last_attempt) >= retry_delay) {
+            id(fetch_departures).execute(board::station_record.id);
+          }
+
+script:
+  - id: find_stop
+    mode: restart
+    parameters:
+      term: string
+    then:
+      - lambda: id(search_status).publish_state("Suche läuft …");
+      - http_request.get:
+          url: !lambda |-
+            return "https://openservice.vrr.de/static03/XML_STOPFINDER_REQUEST?outputFormat=rapidJSON&type_sf=any&anyObjFilter_sf=2&name_sf=" + board::encode(term);
+          capture_response: true
+          max_response_buffer_size: 128kB
+          on_error:
+            - lambda: id(search_status).publish_state("VRR nicht erreichbar");
+          on_response:
+            - lambda: |-
+                if (response->status_code != 200) {
+                  id(search_status).publish_state("VRR meldet einen Fehler");
+                  return;
+                }
+                auto document = json::parse_json(body);
+                auto locations = document["locations"].as<JsonArray>();
+                if (locations.isNull()) {
+                  id(search_status).publish_state("Ungültige Antwort vom VRR. Bitte erneut versuchen.");
+                  return;
+                }
+                auto found = board::find_stop(locations, term);
+                if (found.selected.id.empty()) {
+                  id(search_status).publish_state("Kein Treffer. Schreibweise prüfen oder Ort und Haltestelle zusammen eingeben.");
+                  return;
+                }
+                if (const auto *error = board::store_station(found.selected.id, found.selected.name)) {
+                  id(search_status).publish_state(error);
+                  return;
+                }
+                board::departures.clear();
+                id(data_status) = "Warte auf Abfahrten";
+                id(vrr_failures) = 0;
+                id(fetch_due) = true;
+                const auto label = board::stop_label(board::station_record.name, id(stop_prefix).state);
+                const char *result = found.ambiguous ? "Ersten Treffer gespeichert: " : "Gespeichert: ";
+                id(search_status).publish_state(result + std::string(label) + " (" + board::station_record.id + ")");
+
+  - id: fetch_departures
+    mode: restart
+    parameters:
+      station: string
+    then:
+      - lambda: |-
+          static board::DepartureRequest request;
+          if (request.busy()) return;
+          id(fetch_due) = false;
+          id(last_attempt) = millis();
+          auto earliest = ESPTime::from_epoch_local(id(clock_local).now().timestamp + int(id(walk).state) * 60);
+          auto start = earliest.strftime("&itdDate=%Y%m%d&itdTime=%H%M");
+          auto url = "https://openservice.vrr.de/static03/XML_DM_REQUEST?outputFormat=rapidJSON&type_dm=any&mode=direct&useRealtime=1&limit=50&name_dm=" + board::encode(station) + start;
+          auto done = [station, connected = id(connected_at)](bool ok, std::vector<board::Departure> rows) {
+            // A request can finish after a reconnect or a change of station.
+            if (!id(wlan).is_connected() || connected != id(connected_at)) return;
+            if (station != board::station_record.id) { id(fetch_due) = true; return; }
+            if (ok) {
+              ESP_LOGD("departures", "Received %u departures", unsigned(rows.size()));
+              id(vrr_failures) = 0;
+              board::departures.swap(rows);
+              id(data_status).clear();
+            } else {
+              if (id(vrr_failures) < 3) ++id(vrr_failures);
+              id(last_attempt) = millis();
+              if (id(vrr_failures) == 3) id(data_status) = "VRR ohne Antwort";
+            }
+          };
+          if (!request.start(std::move(url), done)) done(false, {});

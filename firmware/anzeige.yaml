@@ -1,0 +1,44 @@
+substitutions:
+  firmware_version: dev
+
+esphome:
+  min_version: 2026.11.1
+  name: haltestellenanzeige
+  project:
+    name: haltestellenanzeige.waveshare
+    version: "${firmware_version}"
+  includes:
+    - <esp_random.h>
+    - <esp_sntp.h>
+    - <esphome/core/alloc_helpers.h>
+    - board_logic.h
+    - display_views.h
+    - station_storage.h
+    - efa.h
+    - vrr_request.h
+    - portal_save.h
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      # With bounce buffers the IDF detects underruns. An unconditional DMA
+      # restart can itself displace a frame when the VSYNC interrupt runs late.
+      CONFIG_LCD_RGB_RESTART_IN_VSYNC: "n"
+      # Keep the RGB bounce buffers supplied while OTA writes to flash.
+      CONFIG_SPIRAM_XIP_FROM_PSRAM: "y"
+      CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
+      CONFIG_SPIRAM_USE_CAPS_ALLOC: "n"
+      CONFIG_SPIRAM_USE_MALLOC: "y"
+      CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "4096"
+
+packages:
+  display: !include packages/display.yaml
+  network: !include packages/network.yaml
+  settings: !include packages/settings.yaml
+  departures: !include packages/departures.yaml
+  updates: !include packages/updates.yaml
+
+logger:

@@ -1,0 +1,175 @@
+esphome:
+  on_boot:
+    - priority: 300
+      then:
+        - pcf85063.read_time: board_rtc
+        - lambda: |-
+            ESP_LOGI("clock_start", "Boot time %u ms: system clock %s", unsigned(millis()),
+                     id(clock_local).now().is_valid() ? "valid" : "waiting for network time");
+        - lambda: |-
+            board::web_setup_open.store(!board::station_record.id[0]);
+            static board::PortalSave setup_portal;
+            id(portal_http).add_handler(&setup_portal);
+            char password[17];
+            snprintf(password, sizeof(password), "%08lx%08lx",
+                     (unsigned long) random_uint32(), (unsigned long) random_uint32());
+            // Keep the four-byte suffix within the 32-byte Wi-Fi SSID limit.
+            char ssid[33];
+            snprintf(ssid, sizeof(ssid), "%.28s-%03u", App.get_name().c_str(),
+                     unsigned(random_uint32() % 1000));
+            auto ap = id(wlan).get_ap();
+            ap.set_ssid(ssid);
+            ap.set_password(password);
+            id(wlan).set_ap(ap);
+            id(ap_ssid) = ssid;
+            id(ap_password) = password;
+    - priority: -100
+      then:
+        - lambda: |-
+            if (id(ha_api).get_noise_ctx().has_psk()) return;
+            static noise::psk_t key;
+            esp_fill_random(key.data(), key.size());
+            if (!id(ha_api).save_noise_psk(key, false)) {
+              ESP_LOGE("setup", "API key storage failed; restarting");
+              App.safe_reboot();
+              return;
+            }
+            id(ha_api).set_noise_psk(key.data());
+
+    - priority: -100
+      then:
+        - lambda: |-
+            if (board::station_record.id[0]) {
+              id(wlan).set_ap_timeout(0);
+              if (id(wifi_setup_portal).is_active()) id(wifi_setup_portal).end();
+              id(portal_http).deinit();
+            }
+
+interval:
+  - interval: 250ms
+    then:
+      - lambda: |-
+          const bool open = !board::station_record.id[0] ||
+              (id(key_on_screen) && board::active_overlay(id(display_overlay), id(overlay_until), board::uptime_ms()) == board::BootAction::Key &&
+               id(wlan).is_connected() && !id(update_notice) &&
+               id(firmware_release).state != update::UPDATE_STATE_INSTALLING);
+          if (board::web_setup_open.exchange(open) == open) return;
+          if (open) id(portal_http).init();
+          else {
+            id(wlan).set_ap_timeout(0);
+            if (id(wifi_setup_portal).is_active()) id(wifi_setup_portal).end();
+            id(portal_http).deinit();
+          }
+
+network:
+  enable_ipv6: false
+
+wifi:
+  id: wlan
+  enable_rrm: true
+  enable_btm: true
+  min_auth_mode: WPA2
+  reboot_timeout: 0s
+  power_save_mode: none
+  ap:
+    ap_timeout: 60s
+  on_connect:
+    - lambda: |-
+        id(connected_at) = millis();
+        if (!id(clock_local).now().is_valid()) {
+          // SNTP can try before Wi-Fi is ready and wait before retrying.
+          if (esp_sntp_restart()) {
+            ESP_LOGI("clock_start", "Retrying network time after Wi-Fi at %u ms", unsigned(millis()));
+          }
+        }
+        char address[48];
+        id(portal_url) = std::string("http://") + id(wlan).get_ip_addresses()[0].str_to(address) + "/";
+        id(portal_code).set_value(board::local_url());
+        id(vrr_failures) = 0;
+        id(fetch_due) = true;
+
+mdns:
+
+web_server_base:
+  id: portal_http
+
+captive_portal:
+  id: wifi_setup_portal
+
+web_server:
+  ota: false
+  version: 3
+  log: false
+  sorting_groups:
+    - id: stop_setup
+      name: "Haltestelle einrichten · Beispiel: Essen Halbachstr. oder de:05113:9280"
+      sorting_weight: 10
+    - id: trips
+      name: "Fahrplan · Linienlisten sind optional. Leer lassen für alle Linien."
+      sorting_weight: 20
+    - id: appearance
+      name: "Anzeige · Helligkeit, Schrift und Farbe für Linien und Zeiten"
+      sorting_weight: 30
+    - id: quiet
+      name: "Display und Nachtruhe · Gleiche Start- und Endstunde deaktivieren den Zeitplan."
+      sorting_weight: 40
+    - id: maintenance
+      name: "Diagnose und Firmware-Updates"
+      sorting_weight: 50
+  local: true
+
+http_request:
+  timeout: 20s
+  verify_ssl: true
+
+json:
+
+i2c:
+  sda: GPIO15
+  scl: GPIO7
+  scan: false
+
+time:
+  - platform: pcf85063
+    id: board_rtc
+    timezone: Europe/Berlin
+    update_interval: never
+  - platform: sntp
+    id: clock_local
+    on_time_sync:
+      - lambda: ESP_LOGI("clock_start", "Network time synchronized at %u ms", unsigned(millis()));
+      - pcf85063.write_time:
+          id: board_rtc
+    timezone: Europe/Berlin
+
+qr_code:
+  - id: wifi_code
+    value: setup
+  - id: api_key_code
+    value: ""
+  - id: portal_code
+    value: setup
+
+globals:
+  - id: connected_at
+    type: uint32_t
+  - id: ap_ssid
+    type: std::string
+  - id: ap_password
+    type: std::string
+  - id: portal_url
+    type: std::string
+
+api:
+  id: ha_api
+  reboot_timeout: 0s
+  encryption: {}
+
+sensor:
+  - platform: wifi_signal
+    name: "WLAN-Signalstärke"
+    web_server:
+      sorting_group_id: maintenance
+      sorting_weight: 10
+    entity_category: diagnostic
+    update_interval: 30s

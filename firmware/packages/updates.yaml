@@ -1,0 +1,145 @@
+# Override manifest_url at build time when a release feed exists.
+substitutions:
+  manifest_url: "https://simongron.github.io/Haltestellenanzeige/manifest-v2.json"
+
+ota:
+  - platform: http_request
+
+esphome:
+  on_boot:
+    - priority: -50
+      then:
+        - lambda: |-
+            float value;
+            if (id(update_days).make_entity_preference<float>().load(&value)) return;
+            if (!global_preferences->make_preference<float>(fnv1_hash("updatesuche_alle_stunden")).load(&value))
+              value = 24;
+            id(update_days).make_call().set_value(ceilf(value / 24.0f)).perform();
+        - lambda: |-
+            id(firmware_release).add_on_state_callback([] {
+              if (id(firmware_release).state == update::UPDATE_STATE_INSTALLING) {
+                // Home Assistant may request installation before the automatic notice finishes.
+                if (!id(firmware_release).update_info.has_progress) {
+                  const int brightness = std::max(30, int(id(display_brightness).state));
+                  id(backlight_pwm).set_level(brightness / 100.0f);
+                  id(active_brightness) = brightness;
+                  id(panel).update();
+                }
+                return;
+              }
+              id(update_result_received) = true;
+              id(last_check) = millis();
+            });
+
+number:
+  - platform: template
+    id: update_days
+    name: "Intervall der Updatesuche"
+    web_server:
+      sorting_group_id: maintenance
+      sorting_weight: 20
+    min_value: 1
+    unit_of_measurement: d
+    max_value: 7
+    initial_value: 1
+    step: 1
+    optimistic: true
+    restore_value: true
+
+update:
+  - platform: http_request
+    id: firmware_release
+    name: "Firmware"
+    device_class: firmware
+    web_server:
+      sorting_group_id: maintenance
+      sorting_weight: 40
+    source: ${manifest_url}
+    update_interval: never
+    on_update_available:
+      - script.execute: install_with_notice
+
+globals:
+  - id: update_notice
+    type: bool
+  - id: manual_update_message
+    type: std::string
+  - id: update_result_received
+    type: bool
+  - id: checked_this_boot
+    type: bool
+  - id: last_check
+    type: uint32_t
+
+script:
+  - id: install_with_notice
+    mode: single
+    then:
+      - lambda: id(update_notice) = true;
+      - delay: 6s
+      - if:
+          condition:
+            update.is_available: firmware_release
+          then:
+            - update.perform: firmware_release
+      - lambda: id(update_notice) = false;
+  - id: check_updates_from_display
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (id(firmware_release).state == update::UPDATE_STATE_INSTALLING)
+                id(manual_update_message) = "Update wird installiert";
+              else if (!id(wlan).is_connected()) id(manual_update_message) = "WLAN fehlt";
+              else if (!id(clock_local).now().is_valid()) id(manual_update_message) = "Warte auf Uhrzeit";
+              else return true;
+              return false;
+          then:
+            - lambda: |-
+                id(manual_update_message) = "Suche nach Updates ...";
+                id(update_result_received) = false;
+                id(firmware_release).status_clear_error();
+                id(checked_this_boot) = true;
+                id(last_check) = millis();
+            - update.check: firmware_release
+            - wait_until:
+                condition:
+                  lambda: return id(update_result_received) || id(firmware_release).status_has_error();
+                timeout: 45s
+            - lambda: |-
+                if (id(firmware_release).status_has_error() || !id(update_result_received)) {
+                  id(manual_update_message) = "Updatesuche fehlgeschlagen";
+                  return;
+                }
+                switch (id(firmware_release).state) {
+                  case update::UPDATE_STATE_INSTALLING:
+                    id(manual_update_message) = "Update wird installiert";
+                    break;
+                  case update::UPDATE_STATE_AVAILABLE:
+                    id(manual_update_message) = "Update verfügbar";
+                    break;
+                  default:
+                    id(manual_update_message) = "Firmware ist aktuell";
+                    break;
+                }
+
+interval:
+  - interval: 5s
+    then:
+      - lambda: |-
+          if (!id(wlan).is_connected() || !id(clock_local).now().is_valid() ||
+              id(firmware_release).state == update::UPDATE_STATE_INSTALLING) return;
+          if (id(firmware_release).state == update::UPDATE_STATE_AVAILABLE) {
+            if (!id(install_with_notice).is_running() && millis() - id(last_check) >= 900000U)
+              id(install_with_notice).execute();
+            return;
+          }
+          uint32_t period = !id(update_result_received) || id(firmware_release).status_has_error()
+              ? 900000U : uint32_t(id(update_days).state) * 86400000U;
+          if (!id(checked_this_boot) || millis() - id(last_check) >= period) {
+            id(checked_this_boot) = true;
+            id(last_check) = millis();
+            id(update_result_received) = false;
+            id(firmware_release).check();
+          }
