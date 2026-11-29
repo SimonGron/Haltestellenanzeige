@@ -1,0 +1,231 @@
+esphome:
+  on_boot:
+    # Read the original two preferences once when upgrading older installations.
+    - priority: 700
+      then:
+        - lambda: board::restore_station(id(stop_id), id(stop_name));
+    - priority: -50
+      then:
+        - lambda: |-
+            auto migrate_hours = [](auto *target, const char *old_id, float fallback) {
+              float hours;
+              if (target->template make_entity_preference<float>().load(&hours)) return;
+              if (!global_preferences->make_preference<float>(fnv1_hash(old_id)).load(&hours))
+                hours = fallback;
+              target->make_call().set_value(hours).perform();
+            };
+            bool old_night_enabled = false;
+            global_preferences->make_preference<bool>(fnv1_hash("nachtruhe_aktiv")).load(&old_night_enabled);
+            if (old_night_enabled) {
+              migrate_hours(id(night_start), "nachtruhe_ab_stunde", 23);
+              migrate_hours(id(night_end), "nachtruhe_bis_stunde", 5);
+            }
+        - component.update: active_stop
+
+text:
+  - platform: template
+    id: query
+    update_interval: never
+    name: "Haltestelle suchen (Ort und Name oder ID)"
+    web_server:
+      sorting_group_id: stop_setup
+      sorting_weight: 10
+    optimistic: true
+    mode: text
+    max_length: 100
+    on_value:
+      - lambda: |-
+          const auto term = board::trim(x);
+          board::set_choices(*id(chosen_stop), {});
+          if (term.empty()) {
+            id(find_stop).stop();
+            id(search_status).publish_state("");
+          } else {
+            id(find_stop).execute(std::string(term));
+          }
+  - <<: &saved_text
+      platform: template
+      update_interval: never
+      optimistic: true
+      restore_value: true
+      mode: text
+    id: stop_prefix
+    name: "Haltestellen-Präfix ausblenden"
+    web_server:
+      sorting_group_id: appearance
+      sorting_weight: 40
+    max_length: 80
+    on_value:
+      - component.update: active_stop
+  - <<: *saved_text
+    id: included
+    name: "Nur diese Linien (kommagetrennt)"
+    web_server:
+      sorting_group_id: trips
+      sorting_weight: 10
+  - <<: *saved_text
+    id: excluded
+    name: "Diese Linien ausblenden (kommagetrennt)"
+    web_server:
+      sorting_group_id: trips
+      sorting_weight: 20
+
+number:
+  - <<: &saved_number
+      platform: template
+      update_interval: never
+      step: 1
+      optimistic: true
+      restore_value: true
+    id: display_brightness
+    name: "Displayhelligkeit"
+    web_server:
+      sorting_group_id: appearance
+      sorting_weight: 10
+    unit_of_measurement: "%"
+    mode: slider
+    min_value: 0
+    max_value: 100
+    initial_value: 100
+  - <<: *saved_number
+    id: walk
+    on_value:
+      - lambda: board::feed.refresh = true;
+    name: "Fußweg in Minuten"
+    web_server:
+      sorting_group_id: trips
+      sorting_weight: 30
+    min_value: 0
+    max_value: 60
+  - <<: *saved_number
+    id: night_start
+    name: "Nachtruhe Beginn"
+    web_server:
+      sorting_group_id: quiet
+      sorting_weight: 20
+    min_value: 0
+    max_value: 23
+  - <<: *saved_number
+    id: night_end
+    name: "Nachtruhe Ende"
+    web_server:
+      sorting_group_id: quiet
+      sorting_weight: 30
+    min_value: 0
+    max_value: 23
+
+button:
+  - platform: factory_reset
+    id: reset_board
+    internal: true
+
+text_sensor:
+  - platform: template
+    id: search_status
+    name: "Haltestellensuche"
+    web_server:
+      sorting_group_id: stop_setup
+      sorting_weight: 20
+    update_interval: never
+  - platform: template
+    id: active_stop
+    name: "Aktive Haltestelle"
+    web_server:
+      sorting_group_id: stop_setup
+      sorting_weight: 30
+    lambda: return std::string(board::stop_label(board::station_record.name, id(stop_prefix).state));
+    update_interval: never
+
+globals:
+  # Read-only migration inputs for installations with separate station fields.
+  - id: stop_id
+    type: std::string
+    restore_value: true
+    update_interval: never
+    max_restore_data_length: 80
+  - id: stop_name
+    type: std::string
+    restore_value: true
+    update_interval: never
+    max_restore_data_length: 120
+
+# The panel uses GPIO0 as chip select only during its startup SPI sequence.
+# Configure the BOOT input after the display has released the SPI bus.
+binary_sensor:
+  - platform: gpio
+    id: boot_key
+    internal: true
+    setup_priority: -50
+    use_interrupt: false
+    pin:
+      number: GPIO0
+      inverted: true
+      mode: INPUT_PULLUP
+      allow_other_uses: true
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on_off: 30ms
+    on_press:
+      - lambda: id(boot_press_at) = millis();
+    on_release:
+      - lambda: |-
+          if (id(boot_press_at) == 0) return;
+          auto action = board::boot_action(millis() - id(boot_press_at));
+          id(boot_press_at) = 0;
+          if (action == board::BootAction::None) return;
+          if (action == board::BootAction::FactoryReset) {
+            id(reset_board).press();
+            return;
+          }
+          const auto now = millis_64();
+          if (action == board::BootAction::Info && board::overlay.active(now) != action &&
+              !id(check_updates_from_display).is_running())
+            id(check_updates_from_display).execute();
+          board::overlay.show(action, now, id(ha_api).get_noise_ctx().has_psk());
+
+switch:
+  - platform: template
+    id: display_enabled
+    name: "Display aktiv"
+    web_server:
+      sorting_group_id: quiet
+      sorting_weight: 10
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+select:
+  - platform: template
+    id: chosen_stop
+    name: "Haltestelle"
+    options: ["Haltestelle wählen"]
+    update_interval: never
+    web_server:
+      sorting_group_id: stop_setup
+      sorting_weight: 15
+    set_action:
+      - lambda: |-
+          const auto index = id(chosen_stop).index_of(x.c_str(), x.size()).value_or(0);
+          if (index == 0 || index > board::choices.size()) {
+            id(search_status).publish_state("Bitte erneut suchen");
+            return;
+          }
+          const auto &stop = board::choices[index - 1];
+          if (const auto *error = board::store_station(stop.id, stop.name)) {
+            id(search_status).publish_state(error);
+            return;
+          }
+          id(chosen_stop).publish_state(index);
+          id(fetch_departures).stop();
+          board::feed = {};
+          id(active_stop).update();
+          id(search_status).publish_state("Gespeichert");
+  - platform: template
+    id: contrast_color
+    name: "Kontrastfarbe"
+    web_server:
+      sorting_group_id: appearance
+      sorting_weight: 30
+    options: ["Weiß", "Gelb", "Hellblau", "Grün", "Orange"]
+    initial_option: "Orange"
+    optimistic: true
+    restore_value: true

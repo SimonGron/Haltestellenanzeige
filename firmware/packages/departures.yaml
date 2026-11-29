@@ -1,0 +1,84 @@
+interval:
+  - interval: 1s
+    then:
+      - script.execute: update_backlight
+      - lambda: |-
+          if (id(display_resting) || !board::station_record.configured() || ${update_active}) return;
+          if (!id(wlan).is_connected() || !id(clock_local).now().is_valid() || id(fetch_departures).is_running()) return;
+          const auto now = millis();
+          if (now - id(connected_at) >= 2000U && board::feed.start_if_due(now))
+            id(fetch_departures).execute();
+
+script:
+  - id: fetch_departures
+    mode: single
+    then:
+      - http_request.get:
+          url: !lambda |-
+            const auto earliest = board::earliest_departure(id(clock_local).now().timestamp, int(id(walk).state));
+            auto start = ESPTime::from_epoch_local(earliest);
+            return "https://openservice.vrr.de/static03/XML_DM_REQUEST?outputFormat=rapidJSON"
+                   "&type_dm=any&mode=direct&useRealtime=1&limit=50&name_dm="
+                   + board::encode(board::station_record.id) + start.strftime("&itdDate=%Y%m%d&itdTime=%H%M");
+          request_headers:
+            Accept-Encoding: !lambda 'return board::request_gzip ? "gzip" : "identity";'
+          capture_response: true
+          max_response_buffer_size: 524288B
+          on_error:
+            - lambda: board::feed.failed(millis());
+          on_response:
+            - lambda: |-
+                JsonDocument doc(json::heap_json_allocator());
+                std::string_view payload(body);
+                std::unique_ptr<uint8_t[]> storage;
+                const bool complete = response->status_code == 200 && response->is_read_complete();
+                if (complete && !board::decode_departures(payload, storage)) {
+                  ESP_LOGW("departures", "Invalid gzip, retrying without compression");
+                  board::request_gzip = false;
+                  board::feed.failed(millis());
+                  return;
+                }
+                if (complete && board::feed.receive(payload, doc)) {
+                  board::request_gzip = true;
+                  static bool logged = false;
+                  if (storage && !logged) {
+                    ESP_LOGI("departures", "Gzip: %u bytes, decoded %u bytes", unsigned(body.size()), unsigned(payload.size()));
+                    logged = true;
+                  }
+                } else {
+                  ESP_LOGW("departures", "Invalid VRR response: HTTP %d, %u bytes",
+                           response->status_code, unsigned(body.size()));
+                  board::feed.failed(millis());
+                }
+
+  - id: find_stop
+    mode: restart
+    parameters:
+      term: string
+    then:
+      - text_sensor.template.publish:
+          id: search_status
+          state: "Suche läuft …"
+      - http_request.get:
+          url: !lambda |-
+            return "https://openservice.vrr.de/static03/XML_STOPFINDER_REQUEST?outputFormat=rapidJSON&type_sf=any&anyObjFilter_sf=2&name_sf=" + board::encode(term);
+          capture_response: true
+          max_response_buffer_size: 128kB
+          on_error:
+            - text_sensor.template.publish:
+                id: search_status
+                state: "VRR nicht erreichbar"
+          on_response:
+            - lambda: |-
+                if (response->status_code != 200) {
+                  id(search_status).publish_state("VRR meldet einen Fehler");
+                  return;
+                }
+                JsonDocument doc(json::heap_json_allocator());
+                auto locations = response->is_read_complete() ? board::parse_locations(body, doc) : JsonArray{};
+                if (locations.isNull()) {
+                  id(search_status).publish_state("Ungültige VRR-Antwort");
+                  return;
+                }
+                board::set_choices(*id(chosen_stop), board::stop_choices(locations, term));
+                id(search_status).publish_state(board::choices.empty() ? "Keine Treffer" : "Bitte auswählen");

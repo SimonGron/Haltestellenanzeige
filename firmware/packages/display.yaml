@@ -1,0 +1,177 @@
+psram:
+  mode: octal
+  speed: 80MHz
+
+spi:
+  clk_pin: GPIO2
+  mosi_pin: GPIO1
+
+output:
+  - platform: ledc
+    id: backlight_pwm
+    pin:
+      number: GPIO6
+      inverted: true
+    frequency: 5000 Hz
+
+globals:
+  - id: display_resting
+    type: bool
+  - id: boot_press_at
+    type: uint32_t
+  - id: active_brightness
+    type: int
+    initial_value: '-1'
+
+script:
+  - id: update_backlight
+    then:
+      - lambda: |-
+          const auto now = id(clock_local).now();
+          const bool configured = board::station_record.configured();
+          const bool quiet = now.is_valid() && configured &&
+              board::night(now.hour, id(night_start).state, id(night_end).state);
+          id(display_resting) = !id(display_enabled).state || quiet;
+          int brightness = id(display_resting) ? 0 : int(id(display_brightness).state);
+          if (brightness == 0 && board::overlay.active(millis_64()) != board::BootAction::None)
+            brightness = 30;
+          const bool updating = ${update_active};
+          if (updating) brightness = std::max(brightness, 30);
+          if (brightness != id(active_brightness)) {
+            id(backlight_pwm).set_level(brightness / 100.0f);
+            id(active_brightness) = brightness;
+          }
+          if (!updating && id(display_resting)) board::feed.refresh = true;
+
+font:
+  # Doto Black (wght 900, ROND 100). Dot spacing is 3 px and 4 px respectively.
+  - <<: &doto
+      file: ../fonts/Doto.ttf
+      bpp: 4
+      glyphs: ' !"#$%&''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~ÄÖÜäöüß…'
+    id: letters
+    size: 30
+
+  - <<: *doto
+    id: large_letters
+    size: 40
+
+display:
+  - platform: mipi_rgb
+    model: WAVESHARE-3.16-320X820
+    id: panel
+    rotation: 90
+    cs_pin:
+      number: GPIO0
+      allow_other_uses: true
+      ignore_strapping_warning: true
+    pclk_frequency: 16MHz
+    auto_clear_enabled: false
+    update_interval: 1s
+    lambda: |-
+      using View = board::DisplayView;
+      static View previous = View::Initial;
+      if (id(active_brightness) <= 0) {
+        // Don't leave credentials in the frame that lights up on wake.
+        if (previous == View::Pairing || previous == View::Hotspot) {
+          it.fill(Color::BLACK);
+          previous = View::Initial;
+        }
+        return;
+      }
+
+      const auto uptime = millis_64();
+      const auto overlay = board::overlay.active(uptime);
+      const bool web_open = board::web_setup_open.load();
+      const bool connected = id(wlan).is_connected();
+      const bool hotspot = id(wlan).is_ap_active() && web_open;
+      const bool configured = board::station_record.configured();
+      View view = View::Board;
+      if (${update_active}) view = View::Updating;
+      else if (overlay == board::BootAction::Help) view = View::Help;
+      else if (overlay == board::BootAction::Info) view = View::Info;
+      else if (overlay == board::BootAction::Key) view = View::Pairing;
+      else if (!connected) view = hotspot ? View::Hotspot : View::Connecting;
+      else if (!configured) view = View::Portal;
+
+      static size_t previous_contrast = 0;
+      const size_t contrast = id(contrast_color).active_index().value_or(4);
+      const bool fresh = previous != view || previous_contrast != contrast;
+      previous = view;
+      previous_contrast = contrast;
+      const board::Screen screen{it, id(letters), board::display_text_color(contrast)};
+
+      switch (view) {
+        case View::Info: {
+          const char *status = board::feed.status.empty() ? "Betriebsbereit" : board::feed.status.data();
+          if (!configured) status = "Einrichtung offen";
+          else if (!connected) status = "WLAN fehlt";
+          else if (!id(clock_local).now().is_valid()) status = "Warte auf Uhrzeit";
+          else if (id(display_resting)) status = "Anzeige pausiert";
+          char ip[esphome::network::IP_ADDRESS_BUFFER_SIZE];
+          const char *wifi = connected ? "Verbunden" : hotspot ? "Setup-Hotspot" : "Getrennt";
+          screen.info(fresh, status, connected ? id(wlan).get_ip_addresses()[0].str_to(ip) : "-",
+                      wifi, board::home_assistant_connected(id(ha_api)), uptime, web_open, id(manual_update_message));
+          return;
+        }
+        case View::Help: {
+          static bool last_available = false;
+          const bool available = uptime < board::setup_window_ms && id(ha_api).get_noise_ctx().has_psk();
+          if (fresh || last_available != available) screen.help(available);
+          last_available = available;
+          return;
+        }
+        case View::Portal:
+        case View::Pairing: {
+          static esphome::network::IPAddress last_ip;
+          const auto ip = connected ? id(wlan).get_ip_addresses()[0] : esphome::network::IPAddress{};
+          if (!fresh && ip == last_ip) return;
+          last_ip = ip;
+          char address[esphome::network::IP_ADDRESS_BUFFER_SIZE];
+          const auto url = ip.is_set() ? std::string("http://") + ip.str_to(address) + "/" : "";
+          if (view == View::Portal) {
+            id(setup_qr).set_value(board::local_url());
+            screen.portal(id(setup_qr), board::hostname(), url);
+          } else {
+            noise::psk_t key;
+            id(ha_api).get_noise_ctx().load_psk(key);
+            screen.pairing(id(setup_qr), base64_encode(key.data(), key.size()), board::hostname(), url);
+          }
+          return;
+        }
+        case View::Hotspot: {
+          if (!fresh) return;
+          const auto ap = id(wlan).get_ap();
+          screen.hotspot(id(setup_qr), ap.get_ssid().str(), ap.get_password().str());
+          return;
+        }
+        case View::Updating:
+          if (fresh) screen.message("Firmware-Update wird installiert", "Bitte den Stecker nicht ziehen.");
+          return;
+        case View::Connecting:
+          if (fresh) screen.message("WLAN wird verbunden ...");
+          return;
+        case View::Initial:
+          return;
+        case View::Board:
+          break;
+      }
+
+      const auto now = id(clock_local).now();
+      const auto earliest = board::earliest_departure(now.timestamp, int(id(walk).state));
+      std::array<const board::Departure *, board::departure_rows> slots{};
+      std::span<const board::Departure *> visible;
+      std::string_view status = now.is_valid() ? board::feed.status : "Warte auf Uhrzeit";
+      if (status.empty()) {
+        visible = board::visible(board::feed.rows, earliest, id(included).state, id(excluded).state, slots);
+        if (visible.empty()) status = "Keine passenden Abfahrten";
+      }
+      static std::string_view previous_status;
+      const bool redraw = fresh || status != previous_status;
+      previous_status = status;
+      if (!status.empty()) {
+        if (redraw) screen.message(status.data());
+        return;
+      }
+      board::draw_departures(it, id(large_letters), visible, earliest,
+                             screen.color, id(stop_prefix).state, redraw);

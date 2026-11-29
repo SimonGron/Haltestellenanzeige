@@ -1,0 +1,146 @@
+esphome:
+  on_boot:
+    - priority: 300
+      then:
+        - pcf85063.read_time: board_rtc
+        - lambda: |-
+            board::web_setup_open.store(true);
+            static board::PortalSave setup_portal(id(menu_http), id(chosen_stop), id(search_status));
+            id(portal_http).add_handler(&setup_portal);
+            uint8_t bytes[8];
+            random_bytes(bytes, sizeof(bytes));
+            char password[format_hex_size(sizeof(bytes))];
+            format_hex_to(password, bytes, sizeof(bytes));
+            // Keep the four-byte suffix within the 32-byte Wi-Fi SSID limit.
+            char ssid[33];
+            snprintf(ssid, sizeof(ssid), "%.28s-%03u", App.get_name().c_str(),
+                     unsigned(random_uint32() % 1000));
+            auto ap = id(wlan).get_ap();
+            ap.set_ssid(ssid);
+            ap.set_password(password);
+            id(wlan).set_ap(ap);
+    - priority: -100
+      then:
+        - lambda: |-
+            if (id(ha_api).get_noise_ctx().has_psk()) return;
+            static noise::psk_t key;
+            random_bytes(key.data(), key.size());
+            if (!id(ha_api).save_noise_psk(key, false)) {
+              ESP_LOGE("setup", "API key storage failed; restarting");
+              App.safe_reboot();
+              return;
+            }
+            id(ha_api).set_noise_psk(key.data());
+
+        # Keep initial provisioning available, then allow LAN access until
+        # ten minutes after boot. ESPHome already started the HTTP listener.
+        - wait_until:
+            lambda: return board::station_record.configured();
+        - lambda: |-
+            id(wlan).set_ap_timeout(0);
+            if (id(wifi_setup_portal).is_active()) id(wifi_setup_portal).end();
+        - delay: !lambda return board::setup_time_left(millis_64());
+        - lambda: |-
+            board::web_setup_open.store(false);
+            id(portal_http).deinit();
+
+network:
+  enable_ipv4: true
+  enable_ipv6: true
+  min_ipv6_addr_count: 0
+
+wifi:
+  id: wlan
+  enable_rrm: true
+  enable_btm: true
+  min_auth_mode: WPA2
+  reboot_timeout: 0s
+  power_save_mode: light
+  ap:
+    ap_timeout: 60s
+  on_disconnect:
+    - script.stop: fetch_departures
+  on_connect:
+    - script.stop: fetch_departures
+    - lambda: |-
+        id(connected_at) = millis();
+        // SNTP can try before Wi-Fi is ready and wait before retrying.
+        if (!id(clock_local).now().is_valid()) esp_sntp_restart();
+        board::feed.reconnected();
+
+web_server_base:
+  id: portal_http
+
+captive_portal:
+  id: wifi_setup_portal
+
+web_server:
+  id: menu_http
+  ota: false
+  version: 3
+  log: false
+  sorting_groups:
+    - id: stop_setup
+      name: "Suche"
+      sorting_weight: 10
+    - id: trips
+      name: "Fahrplan"
+      sorting_weight: 20
+    - id: appearance
+      name: "Anzeige"
+      sorting_weight: 30
+    - id: quiet
+      name: "Nachtruhe"
+      sorting_weight: 40
+    - id: maintenance
+      name: "Wartung"
+      sorting_weight: 50
+  # Embed our own mobile interface instead of loading the default frontend.
+  js_url: ""
+  js_include: web/menu.js
+  css_include: web/menu.css
+
+http_request:
+  max_concurrent_requests: 2  # Station search and departure board
+  timeout: 20s
+  verify_ssl: true
+
+i2c:
+  sda: GPIO15
+  scl: GPIO7
+  scan: false
+
+time:
+  - platform: pcf85063
+    id: board_rtc
+    timezone: Europe/Berlin
+    update_interval: never
+  - platform: sntp
+    id: clock_local
+    on_time_sync:
+      - pcf85063.write_time:
+          id: board_rtc
+    timezone: Europe/Berlin
+
+qr_code:
+  # Only one setup screen is visible at a time.
+  - id: setup_qr
+    value: ""
+
+globals:
+  - id: connected_at
+    type: uint32_t
+
+api:
+  id: ha_api
+  reboot_timeout: 0s
+  encryption: {}
+
+sensor:
+  - platform: wifi_signal
+    name: "WLAN-Signalstärke"
+    web_server:
+      sorting_group_id: maintenance
+      sorting_weight: 10
+    entity_category: diagnostic
+    update_interval: 30s

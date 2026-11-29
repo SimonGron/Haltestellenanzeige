@@ -1,0 +1,13 @@
+# ESPHome
+.esphome/
+secrets.yaml
+*.bin
+/firmware/.gitignore
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store

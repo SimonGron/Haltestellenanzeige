@@ -1,0 +1,75 @@
+:root {
+  color-scheme: light dark;
+  font: 16px/1.4 system-ui, sans-serif;
+  --page: #f4f5f6;
+  --text: #192127;
+  --panel: #fff;
+  --field: #f9fafb;
+  --line: #dce1e5;
+  --border: #84919b;
+  --muted: #46525b;
+  --hint: #61707a;
+  --accent: #995300;
+  --button: #ffba44;
+  background: var(--page);
+  color: var(--text);
+  accent-color: var(--accent);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #101417;
+    --text: #f5f7f8;
+    --panel: #1d242a;
+    --field: #11171b;
+    --line: #354048;
+    --border: #52616b;
+    --muted: #c1cbd2;
+    --hint: #a0adb5;
+    --accent: #ffba44;
+  }
+}
+* { box-sizing: border-box }
+body { margin: 0 }
+esp-app, .setup { display: block; max-width: 34rem; margin: auto; padding: 1.6rem 1rem 3rem }
+h1 { margin: 0; color: var(--accent); font-size: clamp(1rem, 6.8vw, 2.2rem); letter-spacing: -.035em; overflow-wrap: anywhere }
+.current, .row, label, summary, form { display: flex; gap: .7rem; align-items: center }
+.current { margin: .6rem 0 1.6rem; overflow-wrap: anywhere }
+.stop { border: 2px solid; border-radius: 50%; display: grid; place-items: center; width: 1.5rem; height: 1.5rem; flex: none; font-weight: bold; color: var(--accent) }
+fieldset { margin: 0; padding: 0; border: 0; min-width: 0 }
+details, .panel { background: var(--panel); border-radius: .85rem; padding: 0 1rem; margin-block: .65rem }
+details[open] { padding-bottom: 1rem }
+summary { cursor: pointer }
+summary, h2 { margin: 0; justify-content: space-between; padding: 1rem 0; font-size: 1.12rem; font-weight: 650; list-style: none }
+summary::-webkit-details-marker { display: none }
+summary::after { content: ""; width: .5rem; height: .5rem; border: solid var(--accent); border-width: 0 2px 2px 0; transform: rotate(45deg); margin-right: .25rem }
+[open] summary::after { transform: rotate(225deg) }
+label, .row { justify-content: space-between; flex-wrap: wrap; min-height: 3.5rem; border-top: 1px solid var(--line); padding-block: .45rem }
+input, select, button, .action { font: inherit; border-radius: .5rem; min-width: 0; min-height: 44px; padding: .55rem; background: var(--field); color: inherit; border: 1px solid var(--border) }
+label input, label select { width: 48% }
+input[type=range] { width: 100%; padding: 0; margin: 0 }
+input[type=checkbox] { width: 1.5rem; margin: 0 }
+input::placeholder { color: var(--hint); opacity: 1 }
+output { color: var(--accent); overflow-wrap: anywhere }
+form input, form select { flex: 1; width: 100% }
+button, .action { display: block; text-align: center; text-decoration: none; cursor: pointer; font-weight: 650; color: #17191c; background: var(--button); padding-inline: .85rem; border: none }
+:disabled { opacity: .6; cursor: default }
+p { font-size: .9rem; color: var(--muted); margin: .6rem 0 }
+#notice { color: var(--accent) }
+[hidden], p:empty { display: none }
+#save, .setup form { align-items: stretch; flex-direction: column }
+.panel { padding-bottom: 1rem }
+.panel h2 { padding-bottom: 0 }
+.panel p { margin: .4rem 0 1rem }
+.panel .action + p { margin: 1rem 0 0 }
+.setup form { gap: .85rem }
+.setup label { border: 0; padding: 0; gap: .4rem; font-weight: 550 }
+.setup label input, .setup label select { flex: none; font-weight: 400 }
+.setup .reveal { min-height: 44px; margin: -.55rem 0; justify-content: flex-start; gap: .6rem; font-weight: 400; cursor: pointer }
+.setup .reveal input { width: 1.2rem }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+@media (max-width: 380px) {
+  esp-app, .setup { padding-inline: .65rem }
+  details, .panel { padding-inline: .8rem }
+  #search { flex-direction: column; align-items: stretch }
+  #prefix { width: 100% }
+}
